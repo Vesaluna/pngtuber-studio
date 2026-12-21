@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studio · Review</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:3vw;background:#10131a;color:#ecedf4;font:15px system-ui;max-width:1650px}
+header,nav,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{margin-bottom:28px}
+b{color:#7ee6ca;letter-spacing:2px;font:700 13px monospace}small,footer{color:#a7afc1}header small{margin-left:auto}
+main{display:grid;grid-template-columns:1.9fr minmax(330px,1fr);gap:24px}
+video,canvas{display:block;width:100%;border-radius:12px;background:#07080d}
+canvas{margin:12px 0;cursor:crosshair;height:92px;background:#191e29}
+button,input{font:inherit;color:inherit;border:1px solid #343946;border-radius:8px;background:#1c212c;padding:9px 13px;min-width:0}
+button{cursor:pointer}button:hover,button[aria-pressed=true]{color:#87f1d7;border-color:#68bfaa}
+time{font:14px monospace;color:#7ee6ca}nav input{flex:1}
+#list{max-height:65vh;overflow:auto;margin-top:12px}
+.row{display:grid;grid-template-columns:104px 1fr;gap:4px 10px;width:100%;text-align:left;background:none;border:0;border-bottom:1px solid #292f3e;border-radius:0;padding:16px 6px}
+.row:hover,.active{background:#202631}.row span{grid-column:2;line-height:1.45;font-size:14px;color:#c7cbd7;overflow-wrap:anywhere}
+.flag strong{color:#ffc185}footer{margin-top:16px;font-size:13px}#note{width:100%;margin-top:14px}#count{margin-left:auto}
+@media(max-width:850px){main{grid-template-columns:1fr}#list{max-height:45vh}header{margin:14px 0}}
+</style>
+<header><b>◈ PNGTUBER STUDIO</b> / Edit review <small id="meta"></small></header>
+<main><section><video id="player" controls playsinline preload="auto"></video>
+<canvas id="wave" width="1500" height="140" aria-label="Seek by clicking the waveform"></canvas>
+<nav><time id="clock"></time><button id="back">−2 s</button><button id="next">+2 s</button><button id="loop">Loop ±2 s</button><button id="save">Export notes ↓</button></nav>
+<input id="note" placeholder="Add a note at the playhead and press Enter">
+<footer>Amber marks are listening prompts. Notes stay in this tab until exported.<span id="count"></span></footer>
+</section><aside><nav><input type="search" id="query" placeholder="Find a cue or cut"><button id="flag">Review only</button></nav><div id="list"></div></aside></main>
+<script>
+const data=__REPORT__;
+const $=id=>document.getElementById(id), v=$('player'), c=$('wave'), g=c.getContext('2d');
+const stamp=t=>new Date(Math.max(0,t)*1000).toISOString().slice(11,23);
+v.src=data.file;
+$('meta').textContent=[data.name,data.size,stamp(data.length)].join('   /   ');
+let focus=null,repeat=false,only=false;
+function seek(t){v.currentTime=Math.max(0,Math.min(t,data.length));draw()}
+function draw(){
+ const t=v.currentTime;
+ $('clock').textContent=stamp(t);
+ g.clearRect(0,0,c.width,c.height);
+ g.fillStyle='#78d9c2';
+ data.peaks.forEach((p,x)=>{const h=Math.sqrt(p)*58,w=1500/data.peaks.length;g.fillRect(x*w,70-h,Math.max(1,w-3),2*h+1)});
+ g.fillStyle='#ffc185';
+ for(const row of data.rows) if(row[3])g.fillRect(row[0]*1500/data.length,0,4,16);
+ g.fillStyle='white';g.fillRect(t*1500/data.length,0,3,140)
+}
+function render(){
+ const list=$('list');list.replaceChildren();
+ for(const row of data.rows){
+  const [t,type,text,flag]=row;
+  if((only&&!flag)||!(type+' '+text).toLowerCase().includes($('query').value.toLowerCase()))continue;
+  const btn=document.createElement('button');
+  btn.className='row'+(flag?' flag':'')+(focus===row?' active':'');
+  for(const [tag,value] of [['time',stamp(t)],['strong',type],['span',text]]){
+   const el=document.createElement(tag);el.textContent=value;btn.append(el)
+  }
+  btn.onclick=()=>{focus=row;seek(t-1.5);v.play();render()};
+  list.append(btn)
+ }
+ $('count').textContent=list.childElementCount+' / '+data.rows.length+' markers';
+}
+$('query').oninput=render;
+$('flag').onclick=()=>{$('flag').setAttribute('aria-pressed',only=!only);render()};
+$('loop').onclick=()=>{if(!focus)focus=[v.currentTime];$('loop').setAttribute('aria-pressed',repeat=!repeat);if(repeat){seek(focus[0]-2);v.play()}};
+v.ontimeupdate=()=>{if(repeat&&v.currentTime>focus[0]+2)seek(focus[0]-2);draw()};
+v.onended=()=>{if(repeat){seek(focus[0]-2);v.play()}};
+$('back').onclick=()=>seek(v.currentTime-2);
+$('next').onclick=()=>seek(v.currentTime+2);
+c.onclick=e=>seek(e.offsetX/c.clientWidth*data.length);
+$('note').onkeydown=e=>{
+ if(e.key==='Enter'&&!e.isComposing&&e.target.value.trim()){
+ data.rows.push([v.currentTime,'Note',e.target.value.trim(),true]);data.rows.sort((a,b)=>a[0]-b[0]);e.target.value='';$('query').value='';render();draw()}
+};
+$('save').onclick=()=>{
+ const link=document.createElement('a');
+ link.href=URL.createObjectURL(new Blob([JSON.stringify(data.rows,null,2)],{type:'application/json'}));
+ link.download=data.name+'.notes.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),3000)
+};
+draw();render()
+</script></html>

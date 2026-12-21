@@ -113,19 +113,8 @@ def run_demo(out_dir: Path, preview: bool = True, extract_frame: Path | None = N
 
     info("Generating synthetic base video, BGM loop, and voice cues...")
     source_mp4 = out_dir / "source.mp4"
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error",
-            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=6",
-            "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=6",
-            "-filter_complex", "[1:a]volume=0.06,aformat=channel_layouts=stereo[a]",
-            "-map", "0:v", "-map", "[a]",
-            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k",
-            str(source_mp4),
-        ],
-        check=True,
-    )
+    from .harbor import render
+    render(source_mp4)
 
     sr = 48000
     tb = np.arange(int(sr * 3.0)) / sr
@@ -194,8 +183,8 @@ duck_db = 10.0
     write_json(
         cues_json,
         [
-            {"id": "c1", "emotion": "neutral", "text": "Welcome! This frame is playing directly from the EDL.", "audio": "cue1.wav", "dur": 1.8},
-            {"id": "c2", "emotion": "excited", "text": "Now holding the frame with looped BGM and a popup card!", "audio": "cue2.wav", "dur": 2.2},
+            {"id": "c1", "emotion": "neutral", "text": "Watch the boat as it passes the moon.", "audio": "cue1.wav", "dur": 1.8},
+            {"id": "c2", "emotion": "excited", "text": "There! Did you catch the beam sweeping by?", "audio": "cue2.wav", "dur": 2.2},
         ],
     )
 
@@ -219,23 +208,22 @@ duck_db = 10.0
                 "id": "card1",
                 "style": "panel",
                 "from": "c2",
-                "title": "Drift-Free EDL Hold",
+                "x": 620, "y": 60,
+                "title": "Moonrise Harbor",
                 "lines": [
-                    "Audio   48 kHz sample-exact PCM",
-                    "Mouth   RMS 3-state lip sync",
-                    "Duck    Smooth attack/release",
+                    "North pier    /    3 s beacon",
                 ],
-                "source": "pngtuber-studio offline demo",
             },
             {
                 "id": "card2",
                 "style": "terminal",
-                "at": 3.1,
-                "end": 5.3,
-                "title": "pngtuber-studio demo",
+                "at": 0.1,
+                "close_session": True,
+                "end": 1.6,
+                "title": "station log",
                 "lines": [
-                    "rendering 3 EDL pieces...",
-                    "compositing vtuber layout -> final.mp4",
+                    "19:42   Moonrise",
+                    "19:43   Vessel approaching",
                 ],
             },
         ],

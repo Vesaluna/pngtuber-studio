@@ -11,3 +11,7 @@ build/
 .pytest_cache/
 *.partial
 *.partial.mp4
+.edl_parts/
+.compose_parts/
+.studio_cache/
+.ruff_cache/

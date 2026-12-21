@@ -8,7 +8,8 @@ windows into a final MP4.
 from __future__ import annotations
 
 import array
-import shutil
+import math
+from . import storage
 import subprocess
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -72,6 +73,8 @@ def sprite_timeline(
         e = emos.get(c.get("emotion", idle_key)) or emos[idle_key]
         dur = float(c.get("dur") or 1.2)
         start, end = float(ev["at"]), float(ev["at"]) + dur + linger
+        if end <= 0 or start >= total:
+            continue
         env: list[float] = []
         talk = e.get("sprite_talk")
         half = e.get("sprite_half") if e.get("sprite_half") and (sprites_dir / e["sprite_half"]).exists() else None
@@ -113,6 +116,8 @@ def cut_cues(timeline: dict[str, Any], cues: dict[str, Any]) -> dict[str, Any]:
         c0 = cues.get(ev["cue_id"])
         if ev.get("cut") and c0 and float(c0.get("dur") or 0.0) > float(ev["cut"]):
             cid = f"{ev['cue_id']}#cut"
+            if cid in cues:
+                cid += str(len(evs))
             cues[cid] = {**c0, "dur": float(ev["cut"]), "cut": True}
             ev["cue_id"] = cid
         evs.append(ev)
@@ -309,6 +314,7 @@ def compose(
     t_dur: float | None = None,
     log_override: dict[str, Any] | None = None,
     keep_temp: bool = False,
+    pcm: bool = False,
 ) -> Path:
     """Compose recording + PNG avatar + voice cues + subtitles + popup windows."""
     need("ffmpeg")
@@ -327,6 +333,7 @@ def compose(
     timeline = cut_cues(timeline, cues)
     if offset:
         timeline = {**timeline, "cues": [{**c, "at": round(float(c["at"]) + offset, 3)} for c in timeline.get("cues", [])]}
+    card_timeline = timeline
     if t_start or t_dur:
         timeline = {**timeline, "cues": [{**c, "at": round(float(c["at"]) - t_start, 3)} for c in timeline.get("cues", [])]}
 
@@ -338,6 +345,8 @@ def compose(
     if t_dur:
         total = min(total, t_dur)
 
+    if total <= 0 or t_start < 0:
+        raise ValueError("Selected interval is outside the recording")
     layout = cfg.get("layout", "vtuber")
     if preview and layout in ("side", "vtuber"):
         cfg["canvas"] = [960, 540]
@@ -345,6 +354,8 @@ def compose(
         cfg["margin"] = max(4, int(cfg["margin"] * 0.5))
 
     out_path = Path(out or work_dir / ("preview.mp4" if preview else "final.mp4")).resolve()
+    if out_path in {Path(p).resolve() for p in (project_path, recording, cues_path, timeline_path, cards_path) if p}:
+        raise ValueError("Output would overwrite a project input")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cache_dir = out_path.parent / ".studio_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -354,15 +365,15 @@ def compose(
     if missing:
         raise SystemExit(f"[x] Missing sprite files in {sprites_dir}: {sorted(missing)}")
 
-    lst = out_path.with_suffix(".sprites.ffconcat")
+    lst = storage.temporary(out_path.with_suffix(".ffconcat"))
     with open(lst, "w", encoding="utf-8") as f:
         f.write("ffconcat version 1.0\n")
         for s, dur in runs:
             while dur > 2.05:  # split long holds for macOS encoder stability
-                f.write(f"file '{(sprites_dir / s).as_posix()}'\nduration 2.000\n")
+                f.write(f"file '{storage.concat_path(sprites_dir / s)}'\nduration 2.000\n")
                 dur -= 2.0
-            f.write(f"file '{(sprites_dir / s).as_posix()}'\nduration {dur:.3f}\n")
-        f.write(f"file '{(sprites_dir / runs[-1][0]).as_posix()}'\n")
+            f.write(f"file '{storage.concat_path(sprites_dir / s)}'\nduration {dur:.3f}\n")
+        f.write(f"file '{storage.concat_path(sprites_dir / runs[-1][0])}'\n")
 
     m = int(cfg["margin"])
     vt = layout == "vtuber"
@@ -418,7 +429,7 @@ def compose(
         from .windows import build_window_layers
         cards_dir = Path(cards_path).resolve().parent
         cand = build_window_layers(
-            cache_dir, read_json(Path(cards_path)), timeline, cues, s=cw / 1920,
+            cache_dir, read_json(Path(cards_path)), card_timeline, cues, s=cw / 1920, t_shift=t_start,
             header=proj["card_header"], terminal_title=proj["terminal_title"],
             img_dir=cards_dir,
         )
@@ -450,7 +461,7 @@ def compose(
         fc.append(f"[{n_bg}:v]fps=30,format=rgb24[bgi]")
         fc.append(f"[{n_bg + 1}:v]fps=30,format=rgba[fri]")
         fc.append(f"[bgi][g]overlay={gx0}:{gy0}:shortest=1[b1]")
-        fc.append(f"[b1][fri]overlay=0:0:shortest=1[b1b]")
+        fc.append("[b1][fri]overlay=0:0:shortest=1[b1b]")
         wl = "b1b"
         for i, L in enumerate(win_layers):
             a, b = L["a"], L["b"]
@@ -557,7 +568,8 @@ def compose(
 
     cmd = ["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex", ";".join(fc), "-map", f"[{vlabel}]"]
     if has_aout:
-        cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-map", "[aout]"]
+        cmd += ["-c:a", "pcm_s16le", "-ar", "48000"] if pcm else ["-c:a", "aac", "-b:a", "192k"]
     if preview and has_videotoolbox():
         cmd += ["-c:v", "h264_videotoolbox", "-b:v", "1200k", "-pix_fmt", "yuv420p", "-t", f"{total:.3f}", str(out_path)]
     elif cfg.get("final_codec") == "vt" and has_videotoolbox():
@@ -567,7 +579,7 @@ def compose(
 
     info(f"Compositing {len(audio_cues)} cues, {len(runs)} sprite runs, {len(win_layers)} popup windows -> {out_path}")
     try:
-        subprocess.run(cmd, check=True)
+        storage.publish(cmd, out_path)
     finally:
         if not keep_temp:
             lst.unlink(missing_ok=True)
@@ -590,20 +602,45 @@ def compose_chunked(
     chunk: float = 300.0,
     jobs: int = 2,
     tmp_dir: Path | None = None,
+    offset: float = 0.0,
 ) -> Path:
     """Render compose() in parallel silence-aligned chunks and concatenate losslessly."""
     out = Path(out).resolve()
-    tmp = Path(tmp_dir or out.parent / ".compose_parts")
-    tmp.mkdir(parents=True, exist_ok=True)
+    if not math.isfinite(chunk) or chunk < 0.05 or jobs < 1:
+        raise ValueError("Chunk must be at least 0.05s and jobs must be positive")
     timeline = read_json(Path(timeline_path))
     cmap = {c["id"]: c for c in read_json(Path(cues_path))}
     total = media_duration(Path(recording))
+    if total <= 0:
+        raise ValueError("Empty recording")
+    config = load_project(project_path)
+    sprites = config["sprites"]
+    files = {Path(p).resolve() for p in (project_path, recording, timeline_path, cues_path)}
+    for emotion in sprites["emotions"].values():
+        for field in ("sprite", "sprite_half", "sprite_talk"):
+            if emotion.get(field):
+                files.add((sprites["dir_path"] / emotion[field]).resolve())
+    for cue in cmap.values():
+        if cue.get("audio"):
+            files.add((Path(cues_path).resolve().parent / cue["audio"]).resolve())
+    if cards_path:
+        files.add(Path(cards_path).resolve())
+        for card in read_json(Path(cards_path)):
+            for field in ("img", "image"):
+                if card.get(field):
+                    files.add((Path(cards_path).resolve().parent / card[field]).resolve())
+    if out in files:
+        raise ValueError("Output would overwrite a project input")
+    job = storage.key(storage.signature(), preview, chunk, offset,
+                      [(str(path), storage.digest(path)) for path in sorted(files)])
+    tmp = Path(tmp_dir or out.parent / ".compose_parts").resolve() / job
+    tmp.mkdir(parents=True, exist_ok=True)
     busy = sorted(
-        [(float(e["at"]) - 0.5, float(e["at"]) + float(cmap.get(e["cue_id"].split("#")[0], {}).get("dur") or 6.0) + 2.0) for e in timeline.get("cues", [])]
+        [(float(e["at"]) + offset - 0.5, float(e["at"]) + offset + float(cmap.get(e["cue_id"].split("#")[0], {}).get("dur") or 6.0) + 2.0) for e in timeline.get("cues", [])]
         + [(float(j) - 2.0, float(j) + 2.0) for j in timeline.get("joins", [])]
     )
     todo, t, k = [], 0.0, 0
-    while t < total - 0.05:
+    while t < total:
         b = min(t + chunk, total)
         moved = True
         while moved and b < total:
@@ -611,22 +648,25 @@ def compose_chunked(
             for x0, x1 in busy:
                 if x0 < b < x1:
                     b, moved = x1, True
-        b = round(min(b, total), 3)
-        todo.append((k, t, b - t, tmp / f"{'pv' if preview else 'hq'}_{k:03d}.mp4"))
+        b = total if total - b < 0.05 else math.ceil(b * 30 - 1e-8) / 30
+        todo.append((k, t, b - t, tmp / f"{'pv' if preview else 'hq'}_{k:03d}.mov"))
         t = b
         k += 1
 
     def one(item) -> None:
         idx, start, dur, part = item
-        if part.exists() and part.stat().st_size > 1000:
+        if storage.valid(part) and (idx != 0 or not config["compose"]["subtitles"]
+                                    or part.with_suffix(".partial.ass").exists()):
+            info(f"Resuming chunk {idx + 1}")
             return
-        tmp_part = part.with_name(part.stem + ".partial.mp4")
+        tmp_part = part.with_name(part.stem + ".partial.mov")
         compose(
             project_path, recording, timeline_path, cues_path,
             out=tmp_part, cards_path=cards_path, preview=preview,
-            t_start=start, t_dur=dur, log_override=timeline,
+            t_start=start, t_dur=dur, log_override=timeline, offset=offset, pcm=True,
         )
         tmp_part.replace(part)
+        storage.seal(part)
         info(f"Chunk {idx + 1}/{len(todo)} finished")
 
     one(todo[0])
@@ -634,11 +674,18 @@ def compose_chunked(
         with ThreadPoolExecutor(max(1, jobs)) as ex:
             list(ex.map(one, todo[1:]))
     lst = tmp / "parts.ffconcat"
-    lst.write_text("ffconcat version 1.0\n" + "".join(f"file '{x[3].as_posix()}'\n" for x in todo), encoding="utf-8")
-    subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", "-movflags", "+faststart", str(out)],
-        check=True,
+    lst.write_text("ffconcat version 1.0\n" + "".join(f"file '{storage.concat_path(x[3])}'\n" for x in todo), encoding="utf-8")
+    storage.publish(
+        ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-t", str(total), "-movflags", "+faststart", str(out)],
+        out,
     )
-    shutil.rmtree(tmp, ignore_errors=True)
+    # The first chunk starts at zero and writes the full timeline.
+    first_ass = todo[0][3].with_suffix(".partial.ass")
+    if config["compose"]["subtitles"] and first_ass.is_file():
+        first_ass.replace(out.with_suffix(".ass"))
+    lst.unlink(missing_ok=True)
+    for _, _, _, part in todo:
+        for path in (part, part.with_suffix(".mov.sha256"), part.with_suffix(".partial.ass")):
+            path.unlink(missing_ok=True)
     info(f"Done -> {out}")
     return out

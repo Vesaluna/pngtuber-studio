@@ -79,7 +79,8 @@ class TestCompose(unittest.TestCase):
             bg, fr, pn = make_ui(Path(td), width=960, height=540, badge_text="DEMO")
             for p in (bg, fr, pn):
                 self.assertTrue(p.exists())
-                self.assertEqual(Image.open(p).size, (960, 540))
+                with Image.open(p) as image:
+                    self.assertEqual(image.size, (960, 540))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ Any card may also attach an `"image"` field to open a companion framed image win
 from __future__ import annotations
 
 import hashlib
+from . import storage
 import json
 import re
 from pathlib import Path
@@ -496,13 +497,15 @@ def _cached_card(
     terminal_title: str,
     img_dir: Path | None,
 ) -> Path:
+    source = (img_dir or Path.cwd()) / card["img"] if card.get("img") else None
+    content = storage.digest(source) if source and source.is_file() else None
     key = hashlib.sha1(
-        json.dumps([card, s, header, terminal_title, 1], ensure_ascii=False, sort_keys=True).encode()
+        json.dumps([card, s, header, terminal_title, content], ensure_ascii=False, sort_keys=True).encode()
     ).hexdigest()[:14]
     p = out_dir / f"win_{key}.png"
     if not p.exists():
         img = render_card_image(card, s, header=header, terminal_title=terminal_title, img_dir=img_dir)
-        tmp = p.with_suffix(".tmp.png")
+        tmp = storage.temporary(p)
         img.save(tmp)
         tmp.replace(p)
     return p
@@ -566,7 +569,8 @@ def build_window_layers(
         for i, (a, b, k) in enumerate(sess):
             style = k.get("style", "panel")
             p = _cached_card(k, s, out_dir, header, terminal_title, img_dir)
-            w, h = Image.open(p).size
+            with Image.open(p) as image:
+                w, h = image.size
             m = int(SHADOW * s)
             last = i == len(sess) - 1
             if style in ("spotlight", "alert") or k.get("kind") in ("input", "alert"):
@@ -575,8 +579,8 @@ def build_window_layers(
                 nb = sess[i + 1][0] if not last else b
                 res.append({"png": str(p), "x": x, "y": y, "a": a, "b": max(b, nb) if style == "spotlight" else b, "z": 60 + i})
                 continue
-            bx = (800 - (n % 5) * 44) * s
-            by = (72 + (n % 5) * 38) * s
+            bx = float(k.get("x", 800 - (n % 5) * 44)) * s
+            by = float(k.get("y", 72 + (n % 5) * 38)) * s
             n += 1
             x, y = int(bx) - m, int(by) - m
             ymax = int(SAFE_BOTTOM * s) - h + m
@@ -594,13 +598,14 @@ def build_window_layers(
                 if not img_path.is_absolute() and img_dir:
                     img_path = img_dir / img_path
                 if img_path.exists():
-                    ik = hashlib.sha1(json.dumps([str(img_path), img_path.stat().st_mtime, s], sort_keys=True).encode()).hexdigest()[:14]
+                    ik = hashlib.sha1(json.dumps([str(img_path), storage.digest(img_path), s, k.get("image_title")], sort_keys=True).encode()).hexdigest()[:14]
                     ip = out_dir / f"img_{ik}.png"
                     if not ip.exists():
-                        tmp = ip.with_suffix(".tmp.png")
+                        tmp = storage.temporary(ip)
                         image_window(img_path, s, title=k.get("image_title")).save(tmp)
                         tmp.replace(ip)
-                    iw, ih = Image.open(ip).size
+                    with Image.open(ip) as image:
+                        iw, ih = image.size
                     ix = max(int((GAME_RECT[0] + 20) * s) - m, x - iw + int(16 * s) + 2 * m)
                     iy = min(y + int(60 * s), int(SAFE_BOTTOM * s) - ih + m)
                     res.append({"png": str(ip), "x": ix, "y": iy, "a": a + 0.4, "b": stay, "z": 11 + i})

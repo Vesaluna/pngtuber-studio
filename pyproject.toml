@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pngtuber-studio"
-version = "0.1.0"
+version = "0.2.0"
 description = "Offline declarative PNGTuber / commentary video compositor, drift-free EDL renderer, and procedural popup-window renderer."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
 requires-python = ">=3.10"
 authors = [
     { name = "Haixin Huang (Vesaluna)" },
@@ -23,3 +23,6 @@ pngtuber-studio = "pngtuber_studio.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+pngtuber_studio = ["review.html"]

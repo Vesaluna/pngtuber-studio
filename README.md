@@ -13,9 +13,9 @@ Instead of dragging clips, mouth states, and overlay cards by hand in a GUI edit
 ## Features
 
 - **Drift-free JSON EDL renderer (`pngtuber-studio edl`)**
-  - Encodes every clip, freeze-frame hold, or still image to a uniform frame rate and **sample-exact 48 kHz stereo PCM**, then concatenates video with `-c:v copy` so long timelines never drift.
+  - Encodes every clip, freeze-frame hold, or still image to a uniform frame rate and **sample-exact 48 kHz stereo PCM**, then concatenates video with `-c:v copy` to reduce cumulative timing error.
   - Supports **seamless looping BGM beds** (`loop: [start, end]`) under held frames and `alen` crossfades from source audio into the bed.
-  - Content-SHA1 incremental piece caching: editing one segment only re-renders that segment.
+  - Use `--keep-parts` to reuse verified pieces across runs. Repeated pieces are rendered once per job.
 - **Offline PNGTuber compositor (`pngtuber-studio compose`)**
   - **2-state or 3-state mouth flaps** (`closed / half / open`) driven by each voice cue's RMS amplitude envelope (`hop = 0.1 s`), with emotion `linger` hold-over.
   - Constant-memory, block-by-block 48 kHz stereo voice premixing (`premix_voice`) suitable for multi-hour timelines.
@@ -38,6 +38,24 @@ pip install -e .
 # Generate 100% synthetic assets and render a complete 6-second demo
 pngtuber-studio demo --out-dir ./demo_output --frame ./demo_output/frame.png
 ```
+
+## Review your first edit
+
+Run the demo in a fresh folder. The harbor scene and synthetic cue tones are generated locally. Replace the WAVs and update the cue durations for real narration.
+
+```bash
+cd demo_output
+pngtuber-studio check --folder .
+pngtuber-studio compose --folder . --start 2.5 --duration 2 --preview -o detail.mp4
+pngtuber-studio review preview.mp4 --edl edl.json --timeline timeline.json --cues cues.json
+```
+
+Open `preview.review.html` beside its MP4. Click a marker for 1.5 seconds of pre-roll, seek on the waveform or loop a transition. Press Enter to add a note. Export notes as JSON before closing the tab. Reports include cue text.
+
+- **Preflight** reads project.toml, spliced.mp4, timeline.json, cues.json and optional cards.json. Explicit paths override folder defaults. Missing references fail the check. Timing overlaps and overhangs produce warnings.
+- **Review** flags holds, same-source jumps, overlapping speech cues, stream duration differences above 50 ms and about 10 seconds below −45 dBFS. Analysis uses 8 kHz stereo. Quiet audio is a listening prompt only. No edits are applied.
+- **Resume** with `compose --folder . --chunk 300 --jobs 2 -o final.mp4`. Rerun after interruption. Checksums read referenced media in full. Allow about 691 MB per hour for intermediate PCM in addition to video. Avoid simultaneous identical jobs in one directory.
+- **Cards** accept x and y for panel and terminal placement in 1920-wide reference coordinates, with vertical safe-area limits. Cue anchors follow `--offset`, absolute timings stay fixed. Pass the same offset to review.
 
 ## CLI Commands
 

@@ -4,7 +4,7 @@ Each piece is encoded to a uniform format (default 1920x1080, 30 fps; audio as
 48 kHz stereo PCM with an exact sample count per frame), then concatenated
 without re-encoding the video stream so long timelines never drift.
 
-Rendered pieces are cached by content SHA-1: editing one piece only re-renders
+Rendered pieces are cached by content and render settings: editing one piece only re-renders
 that piece.
 
 Piece kinds
@@ -19,11 +19,14 @@ Optional fields on every piece
   "afi" / "afo": float                     audio fade in / out (seconds)
   "vfi" / "vfo": float                     video fade from / to black (seconds)
 """
+
 from __future__ import annotations
 
 import hashlib
 import json
-import shutil
+import tempfile
+import math
+from . import storage
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -55,7 +58,9 @@ def _bed_filter(b: dict[str, Any], length: float, inp: str, tag: str) -> str:
     ss, g = float(b.get("ss", 0.0)), float(b.get("gain", 1.0))
     lo, hi = b.get("loop") or (None, None)
     if hi is None or lo is None or hi <= lo:
-        return f"[{inp}]{STEREO},atrim={ss:.4f}:{ss + length + 0.05:.4f},asetpts=N/SR/TB,volume={g:.4f}[{tag}]"
+        return (
+            f"[{inp}]{STEREO},atrim={ss:.4f}:{ss + length + 0.05:.4f},asetpts=N/SR/TB,volume={g:.4f}[{tag}]"
+        )
     if ss >= hi:
         ss = lo + (ss - lo) % (hi - lo)
     segs: list[tuple[float, float]] = []
@@ -70,7 +75,9 @@ def _bed_filter(b: dict[str, Any], length: float, inp: str, tag: str) -> str:
         return f"[{inp}]{STEREO},atrim={a:.4f}:{b_:.4f},asetpts=N/SR/TB,volume={g:.4f}[{tag}]"
     labels = [f"{tag}s{i}" for i in range(len(segs))]
     out = f"[{inp}]{STEREO},asplit={len(segs)}" + "".join(f"[{x}i]" for x in labels) + ";"
-    out += "".join(f"[{x}i]atrim={a:.4f}:{b_:.4f},asetpts=N/SR/TB[{x}];" for x, (a, b_) in zip(labels, segs))
+    out += "".join(
+        f"[{x}i]atrim={a:.4f}:{b_:.4f},asetpts=N/SR/TB[{x}];" for x, (a, b_) in zip(labels, segs)
+    )
     return out + "".join(f"[{x}]" for x in labels) + f"concat=n={len(segs)}:v=0:a=1,volume={g:.4f}[{tag}]"
 
 
@@ -91,11 +98,12 @@ def piece_graph(
     width: int = 1920,
     height: int = 1080,
     fps: int = 30,
+    start_frame: int = 0,
 ) -> tuple[list[str], str, str, int]:
     """Return (ffmpeg_inputs, video_filter_[v], audio_filter_[a], frame_count)."""
     n = max(1, round(piece_len(piece) * fps))
     length = n / fps
-    samples = round(n * SAMPLE_RATE / fps)
+    samples = round((start_frame + n) * SAMPLE_RATE / fps) - round(start_frame * SAMPLE_RATE / fps)
     vf = (
         f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
@@ -104,13 +112,32 @@ def piece_graph(
     ins: list[str] = []
 
     if "image" in piece:
-        ins += ["-loop", "1", "-framerate", str(fps), "-t", f"{length + 0.5:.3f}", "-i", _resolve(piece["image"], base_dir)]
+        ins += [
+            "-loop",
+            "1",
+            "-framerate",
+            str(fps),
+            "-t",
+            f"{length + 0.5:.3f}",
+            "-i",
+            _resolve(piece["image"], base_dir),
+        ]
         v = f"[0:v]{vf},trim=end_frame={n},setpts=N/{fps}/TB"
         if piece.get("bed"):
             ins += ["-i", _resolve(piece["bed"]["file"], base_dir)]
-            a = _bed_filter(piece["bed"], length, "1:a", "bd") + f";[bd]anull{_fades(piece, length, 0.0, 0.0)},{end}"
+            a = (
+                _bed_filter(piece["bed"], length, "1:a", "bd")
+                + f";[bd]anull{_fades(piece, length, 0.0, 0.0)},{end}"
+            )
         elif piece.get("asrc"):
-            ins += ["-ss", f"{float(piece.get('ass', 0.0)):.3f}", "-t", f"{length + 0.5:.3f}", "-i", _resolve(piece["asrc"], base_dir)]
+            ins += [
+                "-ss",
+                f"{float(piece.get('ass', 0.0)):.3f}",
+                "-t",
+                f"{length + 0.5:.3f}",
+                "-i",
+                _resolve(piece["asrc"], base_dir),
+            ]
             a = f"[1:a]{STEREO},atrim=0:{length:.4f},asetpts=N/SR/TB{_fades(piece, length, 0.4, 0.4)},{end}"
         else:
             a = f"anullsrc=r={SAMPLE_RATE}:cl=stereo,atrim=end_sample={samples}[a]"
@@ -183,72 +210,180 @@ def render_edl(
     last = len(pieces) - 1 if last is None else last
     idx = list(range(first, last + 1))
 
-    tmp = Path(cache_dir) if cache_dir else base_dir / ".edl_parts"
-    tmp.mkdir(parents=True, exist_ok=True)
-    venc = _venc()
-    parts = part_names(tmp, pieces)
+    if not 0 <= first <= last < len(pieces):
+        raise ValueError("Invalid or empty EDL range")
+    if min(width, height, fps, jobs) <= 0 or width % 2 or height % 2:
+        raise ValueError("Use positive fps/jobs and positive even dimensions")
+    root = Path(cache_dir or base_dir / ".edl_parts").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as folder:
+        tmp = Path(folder)
+        venc = _venc()
+        settings = [storage.signature(), width, height, fps, venc, audio_only]
+        hashes, parts, starts = {}, {}, {}
+        cursor = 0
+        for k in idx:
+            piece = pieces[k]
+            length = piece_len(piece)
+            if not math.isfinite(length) or length <= 0:
+                raise ValueError(f"Piece {k}: duration must be positive")
+            refs = [piece.get(x) for x in ("src", "image", "asrc")]
+            refs.append((piece.get("bed") or {}).get("file"))
+            assets = []
+            for ref in filter(None, refs):
+                path = (base_dir / ref).resolve()
+                if path not in hashes:
+                    hashes[path] = storage.digest(path)
+                assets.append(hashes[path])
+            starts[k] = cursor
+            n = max(1, round(length * fps))
+            samples = round((cursor + n) * SAMPLE_RATE / fps) - round(cursor * SAMPLE_RATE / fps)
+            cursor += n
+            token = storage.key(settings, piece, assets, samples)
+            parts[k] = (root if keep_parts else tmp) / f"piece_{token}"
 
-    def render_one(k: int) -> None:
-        p, base = pieces[k], parts[k]
-        vts, wav = base.with_suffix(".ts"), base.with_suffix(".wav")
-        if wav.exists() and (audio_only or (vts.exists() and vts.stat().st_size > 1000)):
-            return
-        ins, v, a, _ = piece_graph(p, base_dir, width=width, height=height, fps=fps)
-        cmd = ["ffmpeg", "-y", "-v", "error", *ins]
-        if audio_only:
-            cmd += ["-filter_complex", a, "-map", "[a]", "-c:a", "pcm_s16le", "-f", "wav", str(wav) + ".partial"]
-        else:
-            cmd += [
-                "-filter_complex", f"{v};{a}",
-                "-map", "[v]", "-an", *venc, "-f", "mpegts", str(vts) + ".partial",
-                "-map", "[a]", "-vn", "-c:a", "pcm_s16le", "-f", "wav", str(wav) + ".partial",
-            ]
-        what = "image" if "image" in p else f"freeze {p['dur']}s" if "freeze" in p else f"{p['ss']:.1f}-{p['to']:.1f}s"
-        info(f"[{k + 1}/{len(pieces)}] {Path(p.get('src', p.get('image', ''))).name} ({what})")
-        subprocess.run(cmd, check=True)
-        Path(str(wav) + ".partial").replace(wav)
-        if not audio_only:
-            Path(str(vts) + ".partial").replace(vts)
-
-    with ThreadPoolExecutor(max(1, jobs)) as ex:
-        list(ex.map(render_one, sorted(idx, key=lambda k: -piece_len(pieces[k]))))
-
-    la = tmp / f"audio_{first}_{last}.ffconcat"
-    la.write_text(
-        "ffconcat version 1.0\n" + "".join(f"file '{parts[k].with_suffix('.wav').as_posix()}'\n" for k in idx),
-        encoding="utf-8",
-    )
-    info("Concatenating pieces...")
-    if audio_only:
-        out_path = Path(out or base_dir / "spliced_audio.wav")
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(la), "-c:a", "pcm_s16le", str(out_path)],
-            check=True,
+        destination = Path(
+            out or (base_dir / "spliced_audio.wav" if audio_only else edl.get("out") or "spliced.mp4")
         )
-    else:
-        raw_out = out or edl.get("out") or "spliced.mp4"
-        out_path = Path(raw_out)
-        if not out_path.is_absolute():
-            out_path = base_dir / out_path
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        lv = tmp / f"video_{first}_{last}.ffconcat"
-        lv.write_text(
-            "ffconcat version 1.0\n" + "".join(f"file '{parts[k].with_suffix('.ts').as_posix()}'\n" for k in idx),
+        if not audio_only and not destination.is_absolute():
+            destination = base_dir / destination
+        if destination.resolve() in hashes or destination.resolve() == edl_path:
+            raise ValueError("Output would overwrite an EDL input")
+
+        def render_one(k: int) -> None:
+            p, base = pieces[k], parts[k]
+            vts, wav = base.with_suffix(".ts"), base.with_suffix(".wav")
+            if keep_parts and storage.valid(wav) and (audio_only or storage.valid(vts)):
+                info(f"Reusing piece {k + 1}")
+                return
+            ins, v, a, _ = piece_graph(
+                p, base_dir, width=width, height=height, fps=fps, start_frame=starts[k]
+            )
+            cmd = ["ffmpeg", "-y", "-v", "error", *ins]
+            if audio_only:
+                cmd += [
+                    "-filter_complex",
+                    a,
+                    "-map",
+                    "[a]",
+                    "-c:a",
+                    "pcm_s16le",
+                    "-f",
+                    "wav",
+                    str(tmp / wav.name) + ".partial",
+                ]
+            else:
+                cmd += [
+                    "-filter_complex",
+                    f"{v};{a}",
+                    "-map",
+                    "[v]",
+                    "-an",
+                    *venc,
+                    "-f",
+                    "mpegts",
+                    str(tmp / vts.name) + ".partial",
+                    "-map",
+                    "[a]",
+                    "-vn",
+                    "-c:a",
+                    "pcm_s16le",
+                    "-f",
+                    "wav",
+                    str(tmp / wav.name) + ".partial",
+                ]
+            what = (
+                "image"
+                if "image" in p
+                else f"freeze {p['dur']}s"
+                if "freeze" in p
+                else f"{p['ss']:.1f}-{p['to']:.1f}s"
+            )
+            info(f"[{k + 1}/{len(pieces)}] {Path(p.get('src', p.get('image', ''))).name} ({what})")
+            subprocess.run(cmd, check=True)
+            Path(str(tmp / wav.name) + ".partial").replace(wav)
+            if not audio_only:
+                Path(str(tmp / vts.name) + ".partial").replace(vts)
+
+            if keep_parts:
+                storage.seal(wav)
+                if not audio_only:
+                    storage.seal(vts)
+
+        with ThreadPoolExecutor(max(1, jobs)) as ex:
+            unique = {parts[k]: k for k in idx}
+            list(ex.map(render_one, sorted(unique.values(), key=lambda k: -piece_len(pieces[k]))))
+
+        la = tmp / f"audio_{first}_{last}.ffconcat"
+        la.write_text(
+            "ffconcat version 1.0\n"
+            + "".join(f"file '{storage.concat_path(parts[k].with_suffix('.wav'))}'\n" for k in idx),
             encoding="utf-8",
         )
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-f", "concat", "-safe", "0", "-i", str(lv),
-                "-f", "concat", "-safe", "0", "-i", str(la),
-                "-map", "0:v", "-map", "1:a",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
-                str(out_path),
-            ],
-            check=True,
-        )
-    if not keep_parts:
-        shutil.rmtree(tmp, ignore_errors=True)
+        info("Concatenating pieces...")
+        if audio_only:
+            out_path = destination
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            storage.publish(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(la),
+                    "-c:a",
+                    "pcm_s16le",
+                    str(out_path),
+                ],
+                out_path,
+            )
+        else:
+            out_path = destination
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            lv = tmp / f"video_{first}_{last}.ffconcat"
+            lv.write_text(
+                "ffconcat version 1.0\n"
+                + "".join(f"file '{storage.concat_path(parts[k].with_suffix('.ts'))}'\n" for k in idx),
+                encoding="utf-8",
+            )
+            storage.publish(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(lv),
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(la),
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ],
+                out_path,
+            )
     info(f"Done -> {out_path}")
     return out_path

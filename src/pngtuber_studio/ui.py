@@ -309,7 +309,12 @@ def subtitle_chunks(text: str, line_units: float) -> list[str]:
 
 def speech_pauses(work_dir: Path, cues: dict[str, Any], cache_path: Path | None = None) -> dict[str, list[float]]:
     """Detect silences (>= 0.15s) inside longer audio cues using ffmpeg silencedetect."""
+    from . import storage
     cache_p = Path(cache_path or work_dir / ".pauses.json")
+    inputs = [(c["audio"], c["dur"], storage.digest(work_dir / c["audio"]))
+              for c in cues.values() if c.get("audio") and float(c.get("dur") or 0) > 3.5
+              and (work_dir / c["audio"]).is_file()]
+    cache_p = cache_p.with_name("pauses-" + storage.key(inputs) + ".json")
     try:
         cache: dict[str, list[float]] = json.loads(cache_p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -333,7 +338,7 @@ def speech_pauses(work_dir: Path, cues: dict[str, Any], cache_path: Path | None 
     if changed:
         try:
             cache_p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cache_p.with_suffix(".tmp")
+            tmp = storage.temporary(cache_p)
             tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
             tmp.replace(cache_p)
         except OSError:
